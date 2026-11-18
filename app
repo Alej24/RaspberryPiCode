@@ -6,17 +6,19 @@ import time
 from supabase import create_client, Client, ClientOptions
 from dotenv import load_dotenv
 from datetime import datetime, timezone
+from collections import deque
+import uuid
 
 load_dotenv()
 
-MQTT_BROKER = "localhost"
-MQTT_PORT = 1883
+MQTT_BROKER = "water-pi.local"
+MQTT_PORT = 8883
 MQTT_TOPIC = "livestock/water"
 MQTT_STATUS_TOPIC = "livestock/status"
 MQTT_USERNAME = "pi-water-user"
 MQTT_PASSWORD = "b1zim>WZ*-@B"
 
-client_id = f'subscribe-water-mqtt-{random.randint(0, 10000)}'
+client_id = f'subscribe-water-mqtt-{uuid.uuid4()}'
 
 supabase: Client = create_client(
     os.environ.get("SUPABASE_URL"),
@@ -42,6 +44,10 @@ def connect_mqtt():
         callback_api_version=mqtt_client.CallbackAPIVersion.VERSION2,
     )
     
+    client.tls_set(ca_certs="/etc/mosquitto/certs/ca.crt")
+    
+    client.reconnect_delay_set(min_delay=1, max_delay=30)
+    
     client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
         
     client.on_connect = on_connect
@@ -51,6 +57,7 @@ def connect_mqtt():
     return client
 
 def on_message(client, userdata, msg):
+    queue = deque()
     try:
         data = msg.payload.decode("utf-8")
 
@@ -60,16 +67,52 @@ def on_message(client, userdata, msg):
             publish_status_message(client, "Error", "JSON is not valid.")
             print("JSON is not valid")
             return
+        
+        queue.append(data)
+        print("Items in queue: ", queue)
+        cur_data = queue[0]
 
-#       Checks if the json contains the right id that will allow the pi to send the data to the tables 
-        if data.get('controller_id') == '12345':
-            s_id = str(data.get('station_id'))
-            m_id = int(data.get('measurement_id'))
-            measurement = int(data.get('measurement'))
-            battery = float(data.get('battery'))
-            time = str(data.get('t'))
+        while not queue:
+            pos_drinking_event = False
+            pos_refill_event = False
+            s_id = str(cur_data.get('station_id'))
+            measurement = int(cur_data.get('measurement'))
+            battery = float(cur_data.get('battery'))
+            time = str(cur_data.get('t'))
+#           To avoid issues when various messages get published, this will apply the measurement_id to each set of incoming data
+            prev_m_id = 0
+            #m_id = int(data.get('measurement_id'))
+            temp = supabase.table('measurement_history').select('measurement_id').order('measurement_id', desc=True).limit(1).maybe_single().execute()
+            if temp == None:
+                prev_m_id = 0
+            else:
+                prev_m_id = temp.data['measurement_id']
+        
+            m_id = int(prev_m_id) + 1
+#           The following will be used to determine whether any possible drinking or refill event has ocurred. It will also be used to determine the change in the weight of the vase.
+            temp1 = supabase.table("measurement_history").select("measurement").eq("station_id", s_id).order("measurement_id", desc=True).limit(1).maybe_single().execute()
+            if temp1 == None:
+                prev_measurement = 0
+            else:
+                prev_measurement = temp1.data["measurement"]
+            weight_change = measurement - prev_measurement 
+            percent = prev_measurement * 0.05
+            if (weight_change < 0) and (abs(weight_change) >= percent):
+                pos_drinking_event = True
+            if (weight_change > 0) and (abs(weight_change) >= percent):
+                pos_refill_event = True
             
-            error = None
+#           Does not allow negative values for measurement or battery. Also does not allow non existing station_id or incorrect station_id such as 001 instead of 00001.
+            if (measurement < 0) or (battery < 0):
+                publish_status_message(client, "Error", "battery or measurement can not be negative.")
+                print("Battery or measurement can not be negative.")
+                return
+        
+            temp2 = supabase.table("stations").select("station_id").eq("station_id", s_id).execute()
+            if not temp2.data:
+                publish_status_message(client, "Error", "Station does not exist or must be in the format of 0000x.")
+                print("Station does not exist or must be in the format of 0000x.")
+                return
 
 #           Formats the timestamp from the json so that it gets sent to the right column on the table 
             try:
@@ -83,43 +126,49 @@ def on_message(client, userdata, msg):
 
 #           Sends the data to the right columns on the measurement_history table
             try:
-                supabase.table('measurement_history').insert({"measurement_id":f"{m_id:07d}", "station_id":s_id, "measurement":measurement, "battery":battery, "time":t_stamp}).execute()
+                supabase.table('measurement_history').insert({
+                    "measurement_id":f"{m_id:07d}",
+                    "station_id":s_id,
+                    "measurement":measurement,
+                    "battery":battery,
+                    "time":t_stamp,
+                    "weight_change": weight_change,
+                    "possible_drinking_event": pos_drinking_event,
+                    "possible_refill_event": pos_refill_event
+                }).execute()
+                print("Item removed: ", queue.popleft())
             except Exception as e:
-                print("Error writing on measurement_history table: ", repr(e))
+                publish_status_message(client, "Error", "Data could not be written onto measurement_history table.")
+                print("Data could not be written onto measurement_history table: ", repr(e))
+                return
                 
 #           Sends the data to the right column and row on the stations table
             try:
                 supabase.table('stations').update({"battery_life":battery}).eq("station_id",s_id).execute()
             except Exception as e:
-                print("Error writing on stations table: ", repr(e))
-                        
-            if error == None:
-                print("Success")
-            else:
-                print("Status: Bad Request - The data could not be written on tables.")
-        else:
-            publish_status_message(client, "Error", "Controller_id was incorrect or missing.")
-            print("Status: Unauthorized - controller_id was incorrect or missing.")
-    except json.JSONDecodeError as e:
-        print("Status: Bad Request - Request is not json or is written incorrectly: ", repr(e))
-
+                publish_status_message(client, "Error", "Data could not be written onto measurement_history table.")
+                print("Data could not be written onto stations table: ", repr(e))
+                return
+        
+            publish_status_message(client, "Success", "Data was successfully written onto mesurement_history and stations tables.")
+            print("Data was successfully written onto mesurement_history and stations tables.")
     except Exception as e:
-        print("Error processing MQTT msg: ", repr(e))
+        publish_status_message(client, "Error", "Data could not be decoded.")
+        print("Data could not be decoded: ", repr(e))
         
 def subscribe(client: mqtt_client.Client):
-    client.subscribe(MQTT_TOPIC)
-    
     client.on_message = on_message
     
+# Used to publish mstatus messages to the devices sending data.    
 def publish_status_message(client, status, status_message):
     cur_status = {"status": status, "message": status_message}
     
     try:
         result = client.publish(MQTT_STATUS_TOPIC, json.dumps(cur_status), qos=1)
     except Exception as e:
-        print(f"MQTT status publishing error: {e}")
+        print(f"Failed to publish message to livestock/status topic: {e}")
     
-    print(result.rc)
+    print("If result is 0, status message was successfully published to livestock/status. Result: ", result.rc)
     
 def run():
     client = connect_mqtt()
@@ -130,4 +179,3 @@ def run():
     
 if __name__ == '__main__':
     run()
-
